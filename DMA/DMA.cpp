@@ -379,10 +379,42 @@ namespace km
 
     void shutdown()
     {
+        // Reset FPGA PCIe registers BEFORE closing the VMM handle
+        // so the device is clean for the next launch
+        if (vmm_handle && api.LcCreate && api.LcCommand && api.LcClose)
+        {
+            BYTE config[1024] = {};
+            *(DWORD*)(&config[0]) = 2;
+            memcpy(&config[8], "existing", 9);
+
+            HANDLE hLC = api.LcCreate(config);
+            if (hLC)
+            {
+                // Clear the PCIe abort register — same cleanup as SetFPGA
+                unsigned char abort_val[4] = { 0x10, 0x00, 0x10, 0x00 };
+                api.LcCommand(hLC,
+                    LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x002,
+                    4, abort_val, NULL, NULL);
+
+                // Also reset the read-status register
+                unsigned char zero[4] = { 0x00, 0x00, 0x00, 0x00 };
+                api.LcCommand(hLC,
+                    LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x002,
+                    4, zero, NULL, NULL);
+
+                api.LcClose(hLC);
+                std::cout << "[+] FPGA registers cleaned on shutdown.\n";
+            }
+        }
+
         if (vmm_handle && api.Close) {
             api.Close(vmm_handle);
             vmm_handle = nullptr;
         }
+
+        // Small delay to let the FPGA fully release
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
         if (api.hVmm)       { FreeLibrary(api.hVmm);       api.hVmm = nullptr; }
         if (api.hLeechCore)  { FreeLibrary(api.hLeechCore);  api.hLeechCore = nullptr; }
         if (api.hFTD3XX)     { FreeLibrary(api.hFTD3XX);     api.hFTD3XX = nullptr; }
