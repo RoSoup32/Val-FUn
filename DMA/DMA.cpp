@@ -326,8 +326,10 @@ namespace km
         if (hasMemMap)
             std::cout << "[+] Reusing memory map: " << mmap_path << "\n";
 
-        // Try init with memory map first, then without — same args as working build
-        for (int attempt = 0; attempt < 2; attempt++)
+        // Try init — with retries in case FPGA USB is still releasing from last run
+        // Attempt order: with mmap → without mmap → wait+retry × 3
+        int maxRetries = 5;
+        for (int attempt = 0; attempt < maxRetries; attempt++)
         {
             LPCSTR args[8];
             int argc = 0;
@@ -341,21 +343,34 @@ namespace km
                 args[argc++] = mmap_path.c_str();
             }
 
+            std::cout << "[*] VMMDLL_Initialize attempt " << (attempt + 1)
+                      << "/" << maxRetries
+                      << (attempt == 0 && hasMemMap ? " (with mmap)" : "") << "...\n";
+            std::fflush(stdout);
+
             vmm_handle = api.Initialize((DWORD)argc, args);
             if (vmm_handle)
                 break;
 
             if (attempt == 0 && hasMemMap) {
-                std::cerr << "[!] Init failed with memory map — retrying without...\n";
-                // Delete stale mmap so we don't reuse it next time either
+                std::cerr << "[!] Init failed with memory map — deleting stale mmap...\n";
                 std::error_code ec;
                 std::filesystem::remove(mmap_path, ec);
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                hasMemMap = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            else if (attempt < maxRetries - 1) {
+                int waitSec = (attempt + 1) * 2; // 2s, 4s, 6s, 8s
+                std::cerr << "[!] Init failed — FPGA may still be releasing. Waiting "
+                          << waitSec << "s before retry...\n";
+                std::fflush(stderr);
+                std::this_thread::sleep_for(std::chrono::seconds(waitSec));
             }
         }
 
         if (!vmm_handle) {
-            std::cerr << "[!] VMMDLL_Initialize failed — is the FPGA connected?\n";
+            std::cerr << "[!] VMMDLL_Initialize failed after " << maxRetries
+                      << " attempts. Unplug and replug the FPGA, or restart PC.\n";
             return false;
         }
 
@@ -379,8 +394,9 @@ namespace km
 
     void shutdown()
     {
+        std::cout << "[*] Shutting down DMA...\n";
+
         // Reset FPGA PCIe registers BEFORE closing the VMM handle
-        // so the device is clean for the next launch
         if (vmm_handle && api.LcCreate && api.LcCommand && api.LcClose)
         {
             BYTE config[1024] = {};
@@ -390,34 +406,37 @@ namespace km
             HANDLE hLC = api.LcCreate(config);
             if (hLC)
             {
-                // Clear the PCIe abort register — same cleanup as SetFPGA
                 unsigned char abort_val[4] = { 0x10, 0x00, 0x10, 0x00 };
                 api.LcCommand(hLC,
                     LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x002,
                     4, abort_val, NULL, NULL);
-
-                // Also reset the read-status register
-                unsigned char zero[4] = { 0x00, 0x00, 0x00, 0x00 };
-                api.LcCommand(hLC,
-                    LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x002,
-                    4, zero, NULL, NULL);
-
                 api.LcClose(hLC);
-                std::cout << "[+] FPGA registers cleaned on shutdown.\n";
+                std::cout << "[+] FPGA PCIe registers cleared.\n";
             }
         }
 
+        // Close VMM handle first — this releases LeechCore's internal FPGA handle
         if (vmm_handle && api.Close) {
             api.Close(vmm_handle);
             vmm_handle = nullptr;
+            std::cout << "[+] VMM handle closed.\n";
         }
 
-        // Small delay to let the FPGA fully release
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
+        // Free DLLs — this releases the FTD3XX USB handle
         if (api.hVmm)       { FreeLibrary(api.hVmm);       api.hVmm = nullptr; }
         if (api.hLeechCore)  { FreeLibrary(api.hLeechCore);  api.hLeechCore = nullptr; }
         if (api.hFTD3XX)     { FreeLibrary(api.hFTD3XX);     api.hFTD3XX = nullptr; }
+
+        // Reset all function pointers
+        api = {};
+
+        // Wait for USB device to fully release before the process exits
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        std::cout << "[+] DMA shutdown complete.\n";
+
+        // Delete stale memory map — fresh one on next launch
+        std::error_code ec;
+        std::filesystem::remove(GetMemMapPath(), ec);
     }
 
     // ---- public: find process + CR3 fix ------------------------------------
