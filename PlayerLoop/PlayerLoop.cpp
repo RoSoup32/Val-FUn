@@ -163,8 +163,10 @@ void Loop::Start()
 {
     while (true)
     {
-        auto UWorld = km::RPM<uintptr_t>(Cache::Core::BaseAdress + Offsets::UWorld);
-        Cache::Game::UWorld = km::RPM<uintptr_t>(UWorld);
+        // GWorldState key=0 on 13.11 — state[0] IS the UWorld pointer (no encryption)
+        // Single read + strip UE tag bit at bit 0
+        Cache::Game::UWorld = km::RPM<uintptr_t>(Cache::Core::BaseAdress + Offsets::UWorld);
+        Cache::Game::UWorld &= ~1ULL;
         if (!Cache::Game::UWorld) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;

@@ -33,7 +33,8 @@ namespace Cache {
 
 // ---- offsets — loaded at runtime from offsets.json --------------------------
 namespace Offsets {
-    inline uintptr_t UWorld            = 0xCED3E90;
+    // Patch 13.11 (compiled Nov 24 2026) — GWorldState key=0, single-deref
+    inline uintptr_t UWorld            = 0xD6632A0;
     inline uintptr_t GameInstance      = 0x1D8;
     inline uintptr_t GameState         = 0x178;
     inline uintptr_t LocalPlayerArray  = 0x40;
@@ -41,12 +42,12 @@ namespace Offsets {
     inline uintptr_t APawn             = 0x518;
     inline uintptr_t RootComponent     = 0x290;
     inline uintptr_t RelativeLocation  = 0x170;
-    inline uintptr_t CameraManager     = 0x0528;
-    inline uintptr_t CameraPrivate     = 0x17b0;
+    inline uintptr_t CameraManager     = 0x528;
+    inline uintptr_t CameraPrivate     = 0x17B0;
     inline uintptr_t PlayerStateArray  = 0x480;
     inline uintptr_t SpawnedCharacter  = 0xBC0;
     inline uintptr_t PawnPrivate       = 0x4E8;
-    inline uintptr_t DamageHandler     = 0xC68;
+    inline uintptr_t DamageHandler     = 0xC70;
     inline uintptr_t Health            = 0x200;
     inline uintptr_t WasAlly           = 0xF58;
 }
