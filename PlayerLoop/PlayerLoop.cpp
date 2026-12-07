@@ -2,8 +2,13 @@
 #include "../Math/Math.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 
 extern std::atomic<bool> g_esp_active;
+
+// Diagnostic logging — prints every N ticks so it doesn't spam
+static int s_logTick = 0;
+static constexpr int LOG_INTERVAL = 300; // ~3 seconds at 10ms tick
 
 std::vector<BoxData> g_boxes_front;
 std::vector<BoxData> g_boxes_back;
@@ -123,14 +128,20 @@ void RenderLoop::Draw()
     std::vector<BoxData> tmp;
     tmp.reserve(count);
 
+    bool shouldLog = (s_logTick % LOG_INTERVAL < 2);
+    int dbg_noPawn = 0, dbg_self = 0, dbg_ally = 0, dbg_dead = 0;
+    int dbg_noRoot = 0, dbg_zeroPos = 0, dbg_offscreen = 0, dbg_badSize = 0;
+    int dbg_drawn = 0;
+
     for (int i = 0; i < count; i++)
     {
-        if (!pawns[i] || pawns[i] == Cache::Game::APawn) continue;
-        if (was_ally[i]) continue;
-        if (healths[i] <= 0.f || healths[i] > 200.f) continue;
+        if (!pawns[i]) { dbg_noPawn++; continue; }
+        if (pawns[i] == Cache::Game::APawn) { dbg_self++; continue; }
+        if (was_ally[i]) { dbg_ally++; continue; }
+        if (healths[i] <= 0.f || healths[i] > 200.f) { dbg_dead++; continue; }
 
         FVector& pos = positions[i];
-        if (pos.x == 0.0 && pos.y == 0.0 && pos.z == 0.0) continue;
+        if (pos.x == 0.0 && pos.y == 0.0 && pos.z == 0.0) { dbg_zeroPos++; continue; }
 
         FVector head_pos_3d(pos.x, pos.y, pos.z + 90.0);
         FVector foot_pos_3d(pos.x, pos.y, pos.z - 100.0);
@@ -139,16 +150,31 @@ void RenderLoop::Draw()
         FVector2D foot_2d = Cam->w2s(foot_pos_3d);
 
         if (head_2d.x < 0.0 || head_2d.y < 0.0 || foot_2d.x < 0.0 || foot_2d.y < 0.0)
+        {
+            dbg_offscreen++;
+            if (shouldLog && dbg_offscreen <= 2) {
+                std::printf("[Draw] i=%d offscreen: head=(%.0f,%.0f) foot=(%.0f,%.0f) pos=(%.0f,%.0f,%.0f)\n",
+                    i, head_2d.x, head_2d.y, foot_2d.x, foot_2d.y, pos.x, pos.y, pos.z);
+                std::fflush(stdout);
+            }
             continue;
+        }
 
         float box_h = (float)(foot_2d.y - head_2d.y);
-        if (box_h < 4.0f || box_h > Height) continue;
+        if (box_h < 4.0f || box_h > Height) { dbg_badSize++; continue; }
 
         float box_w = box_h * 0.4f;
         float x = (float)head_2d.x - box_w * 0.5f;
         float y = (float)head_2d.y;
 
         tmp.push_back({ x, y, box_w, box_h, healths[i] });
+        dbg_drawn++;
+    }
+
+    if (shouldLog) {
+        std::printf("[Draw] players=%d  noPawn=%d  self=%d  ally=%d  dead=%d  zeroPos=%d  offscreen=%d  badSize=%d  DRAWN=%d\n",
+            count, dbg_noPawn, dbg_self, dbg_ally, dbg_dead, dbg_zeroPos, dbg_offscreen, dbg_badSize, dbg_drawn);
+        std::fflush(stdout);
     }
 
     g_boxes_back = std::move(tmp);
@@ -161,13 +187,27 @@ void RenderLoop::Draw()
  */
 void Loop::Start()
 {
+    std::printf("[Loop] Game thread started. Base=0x%llX  UWorld offset=0x%llX\n",
+        (unsigned long long)Cache::Core::BaseAdress,
+        (unsigned long long)Offsets::UWorld);
+    std::fflush(stdout);
+
     while (true)
     {
+        bool shouldLog = (s_logTick % LOG_INTERVAL == 0);
+        s_logTick++;
+
         // GWorldState key=0 on 13.11 — state[0] IS the UWorld pointer (no encryption)
         // Single read + strip UE tag bit at bit 0
-        Cache::Game::UWorld = km::RPM<uintptr_t>(Cache::Core::BaseAdress + Offsets::UWorld);
-        Cache::Game::UWorld &= ~1ULL;
+        uintptr_t rawUWorld = km::RPM<uintptr_t>(Cache::Core::BaseAdress + Offsets::UWorld);
+        Cache::Game::UWorld = rawUWorld & ~1ULL;
+
         if (!Cache::Game::UWorld) {
+            if (shouldLog) {
+                std::printf("[Loop] UWorld=NULL (raw=0x%llX) — waiting...\n",
+                    (unsigned long long)rawUWorld);
+                std::fflush(stdout);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
         }
@@ -187,6 +227,32 @@ void Loop::Start()
 
         Cache::Game::PlayerArray = km::RPM<uintptr_t>(Cache::Game::GameState + Offsets::PlayerStateArray);
         Cache::Game::PlayerCount = km::RPM<int>(Cache::Game::GameState + Offsets::PlayerStateArray + 0x8);
+
+        if (shouldLog) {
+            std::printf("[Loop] UWorld=0x%llX  GI=0x%llX  GS=0x%llX  PC=0x%llX  Pawn=0x%llX\n",
+                (unsigned long long)Cache::Game::UWorld,
+                (unsigned long long)Cache::Game::GameInstance,
+                (unsigned long long)Cache::Game::GameState,
+                (unsigned long long)Cache::Game::PlayerController,
+                (unsigned long long)Cache::Game::APawn);
+            std::printf("[Loop] CamMgr=0x%llX  PlayerArr=0x%llX  Count=%d\n",
+                (unsigned long long)Cache::Game::CameraManager,
+                (unsigned long long)Cache::Game::PlayerArray,
+                Cache::Game::PlayerCount);
+            std::printf("[Loop] Camera: Loc=(%.1f, %.1f, %.1f)  Rot=(%.1f, %.1f, %.1f)  FOV=%.1f\n",
+                Cache::View::view.Location.x,
+                Cache::View::view.Location.y,
+                Cache::View::view.Location.z,
+                Cache::View::view.Rotation.x,
+                Cache::View::view.Rotation.y,
+                Cache::View::view.Rotation.z,
+                Cache::View::view.FOV);
+            std::printf("[Loop] MyPos=(%.1f, %.1f, %.1f)\n",
+                Cache::Game::RelativeLocation.x,
+                Cache::Game::RelativeLocation.y,
+                Cache::Game::RelativeLocation.z);
+            std::fflush(stdout);
+        }
 
         RenderLoop::Draw();
 
