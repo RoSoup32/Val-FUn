@@ -1,0 +1,18 @@
+{
+    "UWorld":            "0xD727560",
+    "GameInstance":      "0x1D8",
+    "GameState":         "0x178",
+    "LocalPlayerArray":  "0x40",
+    "PlayerController":  "0x38",
+    "APawn":             "0x518",
+    "RootComponent":     "0x290",
+    "RelativeLocation":  "0x320",
+    "CameraManager":     "0x528",
+    "CameraPrivate":     "0x580",
+    "PlayerStateArray":  "0x480",
+    "SpawnedCharacter":  "0x0BC8",
+    "PawnPrivate":       "0x4E8",
+    "DamageHandler":     "0xC70",
+    "Health":            "0x200",
+    "WasAlly":           "0xF58"
+}
