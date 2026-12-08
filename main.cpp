@@ -257,8 +257,8 @@ int main()
     }
     std::cout << "[+] Module base: 0x" << std::hex << Cache::Core::BaseAdress << std::dec << "\n";
 
-    /* 5. start game-data thread */
-    std::thread(Loop::Start).detach();
+    /* 5. start game-data thread (stored so we can join before shutdown) */
+    std::thread gameThread(Loop::Start);
     std::cout << "[+] Game data thread started.\n";
 
     /* 6. hotkey instructions */
@@ -301,9 +301,15 @@ int main()
         Sleep(50);
     }
 
-    /* cleanup — render thread handles its own window destruction */
+    /* cleanup — stop game thread first, then render thread, then DMA */
+    Loop::Stop();
+    if (gameThread.joinable())
+        gameThread.join();
+    std::cout << "[+] Game thread stopped.\n";
+
     if (renderThread.joinable())
         renderThread.join();
+    std::cout << "[+] Render thread stopped.\n";
 
     km::shutdown();
     timeEndPeriod(1);

@@ -45,7 +45,7 @@ namespace Offsets {
     inline uintptr_t CameraManager     = 0x528;
     inline uintptr_t CameraPrivate     = 0x17B0;
     inline uintptr_t PlayerStateArray  = 0x480;
-    inline uintptr_t SpawnedCharacter  = 0xBC0;
+    inline uintptr_t SpawnedCharacter  = 0xBC8;
     inline uintptr_t PawnPrivate       = 0x4E8;
     inline uintptr_t DamageHandler     = 0xC70;
     inline uintptr_t Health            = 0x200;

@@ -10,6 +10,10 @@ extern std::atomic<bool> g_esp_active;
 static int s_logTick = 0;
 static constexpr int LOG_INTERVAL = 300; // ~3 seconds at 10ms tick
 
+// Stop flag so the game thread can be joined cleanly on shutdown
+static std::atomic<bool> s_stop{false};
+static std::atomic<bool> s_running{false};
+
 std::vector<BoxData> g_boxes_front;
 std::vector<BoxData> g_boxes_back;
 std::atomic<bool>    g_boxes_dirty{false};
@@ -25,6 +29,14 @@ void RenderLoop::Draw()
     if (!Cache::Game::UWorld || !Cache::Game::GameState)
         return;
     if (!Cache::Game::PlayerArray || Cache::Game::PlayerCount <= 0 || Cache::Game::PlayerCount > 64)
+        return;
+
+    // Sanity: skip if camera view is garbage (no valid projection possible)
+    if (Cache::View::view.FOV < 1.0f || Cache::View::view.FOV > 170.0f)
+        return;
+    if (Cache::View::view.Location.x == 0.0 &&
+        Cache::View::view.Location.y == 0.0 &&
+        Cache::View::view.Location.z == 0.0)
         return;
 
     int count = Cache::Game::PlayerCount;
@@ -187,12 +199,15 @@ void RenderLoop::Draw()
  */
 void Loop::Start()
 {
+    s_stop.store(false);
+    s_running.store(true);
+
     std::printf("[Loop] Game thread started. Base=0x%llX  UWorld offset=0x%llX\n",
         (unsigned long long)Cache::Core::BaseAdress,
         (unsigned long long)Offsets::UWorld);
     std::fflush(stdout);
 
-    while (true)
+    while (!s_stop.load(std::memory_order_relaxed))
     {
         bool shouldLog = (s_logTick % LOG_INTERVAL == 0);
         s_logTick++;
@@ -215,18 +230,55 @@ void Loop::Start()
         Cache::Game::GameInstance = km::RPM<uintptr_t>(Cache::Game::UWorld + Offsets::GameInstance);
         Cache::Game::GameState   = km::RPM<uintptr_t>(Cache::Game::UWorld + Offsets::GameState);
 
+        // Null-guard the local player chain — lobby/loading has these as 0
+        if (!Cache::Game::GameInstance || !Cache::Game::GameState) {
+            if (shouldLog) {
+                std::printf("[Loop] GI=0x%llX GS=0x%llX — not in game yet\n",
+                    (unsigned long long)Cache::Game::GameInstance,
+                    (unsigned long long)Cache::Game::GameState);
+                std::fflush(stdout);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+
         auto LocalPlayerArray = km::RPM<uintptr_t>(Cache::Game::GameInstance + Offsets::LocalPlayerArray);
+        if (!LocalPlayerArray) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
         Cache::Game::LocalPlayerArray = km::RPM<uintptr_t>(LocalPlayerArray);
+        if (!Cache::Game::LocalPlayerArray) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+
         Cache::Game::PlayerController = km::RPM<uintptr_t>(Cache::Game::LocalPlayerArray + Offsets::PlayerController);
+        if (!Cache::Game::PlayerController) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+
         Cache::Game::APawn            = km::RPM<uintptr_t>(Cache::Game::PlayerController + Offsets::APawn);
-        Cache::Game::RootComponent    = km::RPM<uintptr_t>(Cache::Game::APawn + Offsets::RootComponent);
-        Cache::Game::RelativeLocation = km::RPM<FVector>(Cache::Game::RootComponent + Offsets::RelativeLocation);
         Cache::Game::CameraManager    = km::RPM<uintptr_t>(Cache::Game::PlayerController + Offsets::CameraManager);
 
-        Cam->GetView();
+        // Only read position/camera if we have valid pointers
+        if (Cache::Game::APawn) {
+            Cache::Game::RootComponent    = km::RPM<uintptr_t>(Cache::Game::APawn + Offsets::RootComponent);
+            if (Cache::Game::RootComponent)
+                Cache::Game::RelativeLocation = km::RPM<FVector>(Cache::Game::RootComponent + Offsets::RelativeLocation);
+        }
+
+        // Only update camera if CameraManager is valid — prevents garbage view
+        if (Cache::Game::CameraManager)
+            Cam->GetView();
 
         Cache::Game::PlayerArray = km::RPM<uintptr_t>(Cache::Game::GameState + Offsets::PlayerStateArray);
         Cache::Game::PlayerCount = km::RPM<int>(Cache::Game::GameState + Offsets::PlayerStateArray + 0x8);
+
+        // Clamp player count to sane range
+        if (Cache::Game::PlayerCount < 0) Cache::Game::PlayerCount = 0;
+        if (Cache::Game::PlayerCount > 64) Cache::Game::PlayerCount = 0;
 
         if (shouldLog) {
             std::printf("[Loop] UWorld=0x%llX  GI=0x%llX  GS=0x%llX  PC=0x%llX  Pawn=0x%llX\n",
@@ -258,4 +310,18 @@ void Loop::Start()
 
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+
+    s_running.store(false);
+    std::printf("[Loop] Game thread stopped.\n");
+    std::fflush(stdout);
+}
+
+void Loop::Stop()
+{
+    s_stop.store(true);
+}
+
+bool Loop::Running()
+{
+    return s_running.load();
 }

@@ -19,6 +19,8 @@ extern std::atomic<bool>    g_boxes_dirty;
 
 namespace Loop {
     void Start();
+    void Stop();   // signal the game thread to exit
+    bool Running(); // check if game thread is still running
 }
 
 namespace RenderLoop {

@@ -18,4 +18,6 @@ FVector2D Camera::w2s(FVector world_location)
     return W2S(Cache::View::view, world_location);
 }
 
-Camera* Cam = new Camera();
+// Static instance — no heap allocation, no leak
+static Camera s_cam;
+Camera* Cam = &s_cam;
