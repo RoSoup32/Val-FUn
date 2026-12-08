@@ -1,4 +1,7 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Windows.h>
 #include <cstdint>
 #include <string>
@@ -7,9 +10,8 @@
 
 /*
  *  DMA memory-read layer via vmm.dll (MemProcFS / LeechCore).
- *  Matches the LoL DMA pattern: LoadLibrary + direct function calls,
- *  NO FreeLibrary on shutdown, NO USB cycling. VMMDLL_Close only.
- *  Process exit handles all cleanup naturally.
+ *  Dynamically loads VMMDLL + LeechCore exports.
+ *  Implements: memory map dump, FPGA register cleanup, CR3/DTB fix, scatter reads.
  */
 
 typedef HANDLE VMM_HANDLE;
@@ -75,7 +77,6 @@ typedef VOID(__stdcall* fn_VMMDLL_Scatter_CloseHandle)(VMMDLL_SCATTER_HANDLE hS)
 // ---- config constants -------------------------------------------------------
 
 #define VMMDLL_OPT_PROCESS_DTB          0x4000000100000000ULL
-#define VMMDLL_OPT_REFRESH_ALL          0x2001000100000000ULL
 #define LC_OPT_FPGA_FPGA_ID             0x0300000100000000ULL
 #define LC_OPT_FPGA_DEVICE_ID           0x0300000200000000ULL
 #define LC_OPT_FPGA_VERSION_MAJOR       0x0300000300000000ULL
@@ -85,24 +86,6 @@ typedef VOID(__stdcall* fn_VMMDLL_Scatter_CloseHandle)(VMMDLL_SCATTER_HANDLE hS)
 #define VMM_FLAG_ZEROPAD_ON_FAIL        0x0002
 
 #define LC_CMD_FPGA_CFGREGPCIE_MARKWR   0x0000000400000000ULL
-
-// ---- LeechCore config struct (proper version, matches LoL DMA) --------------
-
-#define LC_CONFIG_VERSION               0xc0fd0002
-
-struct LC_CONFIG {
-    DWORD dwVersion;
-    DWORD dwPrintfVerbosity;
-    char szDevice[260];
-    char szRemote[260];
-    PVOID pfnPrintfOpt;
-    ULONG64 paMax;
-    BOOL fVolatile;
-    BOOL fWritable;
-    BOOL fRemote;
-    BOOL fRemoteDisableCompress;
-    char szDeviceName[260];
-};
 
 // ---- LeechCore function typedefs -------------------------------------------
 
@@ -162,7 +145,6 @@ namespace km
 
     bool init();
     void shutdown();
-    bool reattach();
     bool find_process(const char* exe_name);
     uintptr_t GetBase();
     bool ReadRaw(uintptr_t address, void* buffer, size_t size);
@@ -179,7 +161,7 @@ namespace km
         ReadRaw(address, arr, sizeof(T) * count);
     }
 
-    // Scatter read support
+    // Scatter read support — returns nullptr if unavailable
     VMMDLL_SCATTER_HANDLE CreateScatterHandle();
     void CloseScatterHandle(VMMDLL_SCATTER_HANDLE handle);
     bool AddScatterRead(VMMDLL_SCATTER_HANDLE handle, uintptr_t address, void* buffer, size_t size);

@@ -19,8 +19,6 @@ namespace km
     }
 
     // ---- internal: load DLLs ------------------------------------------------
-    // Same as LoL DMA: LoadLibrary once, never FreeLibrary.
-    // Process exit handles all DLL cleanup naturally.
 
     static bool LoadLibraries()
     {
@@ -35,7 +33,7 @@ namespace km
         if (!api.hLeechCore)
             std::cerr << "[!] leechcore.dll not found — FPGA setup will be skipped.\n";
         if (!api.hFTD3XX)
-            std::cerr << "[!] FTD3XX.dll not found.\n";
+            std::cerr << "[!] FTD3XX.dll not found — FPGA USB may not work.\n";
 
         return true;
     }
@@ -62,7 +60,7 @@ namespace km
             return false;
         }
 
-        // Extended (optional)
+        // Extended (optional — graceful fallback if missing)
         api.ConfigGet               = (fn_VMMDLL_ConfigGet)              V(api.hVmm, "VMMDLL_ConfigGet");
         api.ConfigSet               = (fn_VMMDLL_ConfigSet)              V(api.hVmm, "VMMDLL_ConfigSet");
         api.InitializePlugins       = (fn_VMMDLL_InitializePlugins)      V(api.hVmm, "VMMDLL_InitializePlugins");
@@ -87,24 +85,40 @@ namespace km
         return true;
     }
 
-    // ---- internal: dump physical memory map from live handle -----------------
+    // ---- internal: dump physical memory map ---------------------------------
 
     static std::string GetMemMapPath()
     {
         return (std::filesystem::temp_directory_path() / "mmap.txt").string();
     }
 
-    static bool DumpMemoryMapFromHandle(VMM_HANDLE handle)
+    static bool DumpMemoryMap()
     {
-        if (!handle || !api.Map_GetPhysMem || !api.MemFree)
+        if (!api.Map_GetPhysMem || !api.MemFree) {
+            std::cerr << "[!] Memory map exports unavailable — skipping dump.\n";
             return false;
+        }
 
         std::string mmap_path = GetMemMapPath();
+
+        if (std::filesystem::exists(mmap_path)) {
+            std::cout << "[+] Reusing memory map: " << mmap_path << "\n";
+            return true;
+        }
+
+        std::cout << "[*] Dumping physical memory map...\n";
+
+        LPCSTR args[] = { "", "-device", "fpga", "-waitinitialize", "-norefresh" };
+        VMM_HANDLE hTemp = api.Initialize(5, args);
+        if (!hTemp) {
+            std::cerr << "[!] Could not open temp VMM handle for memory map.\n";
+            return false;
+        }
 
         VMMDLL_MAP_PHYSMEM* pMap = nullptr;
         bool ok = false;
 
-        if (api.Map_GetPhysMem(handle, &pMap) && pMap &&
+        if (api.Map_GetPhysMem(hTemp, &pMap) && pMap &&
             pMap->dwVersion == VMMDLL_MAP_PHYSMEM_VERSION && pMap->cMap > 0)
         {
             std::ofstream out(mmap_path);
@@ -122,15 +136,20 @@ namespace km
                 std::cout << "[+] Memory map dumped (" << std::dec << pMap->cMap << " regions)\n";
             }
         }
+        else
+        {
+            std::cerr << "[!] Failed to read physical memory map.\n";
+        }
 
         if (pMap)
             api.MemFree(pMap);
 
+        Sleep(3000);
+        api.Close(hTemp);
         return ok;
     }
 
     // ---- internal: FPGA register cleanup ------------------------------------
-    // Uses proper LC_CONFIG struct like LoL DMA instead of raw byte array hack.
 
     static bool SetFPGA()
     {
@@ -149,11 +168,12 @@ namespace km
         {
             if (api.LcCreate && api.LcCommand && api.LcClose)
             {
-                LC_CONFIG config = {};
-                config.dwVersion = LC_CONFIG_VERSION;
-                strncpy_s(config.szDevice, "existing", _TRUNCATE);
+                // LC_CONFIG: dwVersion at offset 0, szDevice at offset 8
+                BYTE config[1024] = {};
+                *(DWORD*)(&config[0]) = 2;
+                memcpy(&config[8], "existing", 9);
 
-                HANDLE hLC = api.LcCreate(&config);
+                HANDLE hLC = api.LcCreate(config);
                 if (hLC)
                 {
                     unsigned char abort_val[4] = { 0x10, 0x00, 0x10, 0x00 };
@@ -167,6 +187,10 @@ namespace km
                 {
                     std::cerr << "[!] Could not open LeechCore handle for FPGA setup.\n";
                 }
+            }
+            else
+            {
+                std::cerr << "[!] LeechCore exports missing — FPGA register cleanup skipped.\n";
             }
         }
 
@@ -184,11 +208,11 @@ namespace km
             return false;
         }
 
+        // Check if module resolution already works — no fix needed
         PVOID moduleEntry = nullptr;
         if (api.Map_GetModuleFromNameU(vmm_handle, process_id,
                 (LPSTR)process_name, &moduleEntry, 0))
         {
-            if (moduleEntry && api.MemFree) api.MemFree(moduleEntry);
             std::cout << "[+] Module found without CR3 fix.\n";
             return true;
         }
@@ -202,9 +226,8 @@ namespace km
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        bool pluginReady = false;
-        while (std::chrono::steady_clock::now() < deadline)
+        // Wait for procinfo plugin to finish scanning
+        for (int attempt = 0; attempt < 600; attempt++)
         {
             BYTE progress[4] = {};
             DWORD bytesRead = 0;
@@ -212,42 +235,37 @@ namespace km
                 L"\\misc\\procinfo\\progress_percent.txt",
                 progress, 3, &bytesRead, 0);
 
-            if (nt == VMMDLL_STATUS_SUCCESS && atoi((char*)progress) == 100) {
-                pluginReady = true;
+            if (nt == VMMDLL_STATUS_SUCCESS && atoi((char*)progress) == 100)
                 break;
-            }
 
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
-        if (!pluginReady) {
-            std::cerr << "[!] procinfo plugin did not finish.\n";
-            return false;
-        }
-
+        // Query dtb.txt file size via VFS
         s_dtb_file_size = 0x80000;
         VMMDLL_VFS_FILELIST2 vfsFileList = {};
         vfsFileList.dwVersion = VMMDLL_VFS_FILELIST_VERSION;
         vfsFileList.pfnAddFile = VfsAddFileCb;
         api.VfsListU(vmm_handle, (LPSTR)"\\misc\\procinfo\\", &vfsFileList);
 
+        // Read dtb.txt
         auto buffer = std::make_unique<BYTE[]>((size_t)s_dtb_file_size);
         DWORD bytesRead = 0;
         auto nt = api.VfsReadW(vmm_handle,
             L"\\misc\\procinfo\\dtb.txt",
             buffer.get(), (DWORD)(s_dtb_file_size - 1), &bytesRead, 0);
 
-        if (nt != VMMDLL_STATUS_SUCCESS || bytesRead == 0) {
+        if (nt != VMMDLL_STATUS_SUCCESS) {
             std::cerr << "[!] Failed to read dtb.txt\n";
             return false;
         }
 
+        // Parse DTB entries — collect candidates with PID 0 or matching name
         std::vector<uint64_t> candidates;
-        std::string content((char*)buffer.get(), (size_t)bytesRead);
+        std::string content((char*)buffer.get());
         std::istringstream iss(content);
         std::string line;
         std::string target(process_name);
-        std::string targetPrefix = target.substr(0, 14);
 
         while (std::getline(iss, line))
         {
@@ -261,22 +279,8 @@ namespace km
             {
                 if (pid == 0)
                     candidates.push_back(dtb);
-                else if (target.find(name) != std::string::npos)
+                if (target.find(name) != std::string::npos)
                     candidates.push_back(dtb);
-                else {
-                    bool match = true;
-                    size_t len = (name.size() < targetPrefix.size()) ? name.size() : targetPrefix.size();
-                    if (len >= 3) {
-                        for (size_t ci = 0; ci < len; ci++) {
-                            if (tolower((unsigned char)name[ci]) != tolower((unsigned char)targetPrefix[ci])) {
-                                match = false;
-                                break;
-                            }
-                        }
-                        if (match)
-                            candidates.push_back(dtb);
-                    }
-                }
             }
         }
 
@@ -289,7 +293,6 @@ namespace km
             if (api.Map_GetModuleFromNameU(vmm_handle, process_id,
                     (LPSTR)process_name, &moduleEntry, 0))
             {
-                if (moduleEntry && api.MemFree) api.MemFree(moduleEntry);
                 std::cout << "[+] CR3/DTB fixed!  DTB=0x"
                           << std::hex << dtb << std::dec << "\n";
                 return true;
@@ -301,8 +304,6 @@ namespace km
     }
 
     // ---- public: init -------------------------------------------------------
-    // Matches LoL DMA pattern: simple init, retry without memmap on fail.
-    // NO USB cycling. NO pre-init device reset. Just init and go.
 
     bool init()
     {
@@ -312,56 +313,37 @@ namespace km
         if (!ResolveExports())
             return false;
 
+        // Dump physical memory map for faster reads
+        bool hasMemMap = DumpMemoryMap();
+
+        // Build init arguments
         std::string mmap_path = GetMemMapPath();
-        bool hasMemMap = std::filesystem::exists(mmap_path);
-        if (hasMemMap)
-            std::cout << "[+] Reusing memory map: " << mmap_path << "\n";
 
-        // First attempt: with memory map if available
-        {
-            LPCSTR args[8];
-            int argc = 0;
-            args[argc++] = "";
-            args[argc++] = "-device";
-            args[argc++] = "fpga://algo=0";
-            args[argc++] = "-norefresh";
+        LPCSTR args[8];
+        int argc = 0;
+        args[argc++] = "";
+        args[argc++] = "-device";
+        args[argc++] = "fpga://algo=0";
 
-            if (hasMemMap) {
-                args[argc++] = "-memmap";
-                args[argc++] = mmap_path.c_str();
-            }
-
-            std::cout << "[*] VMMDLL_Initialize"
-                      << (hasMemMap ? " (with mmap)" : "") << "...\n";
-            std::fflush(stdout);
-
-            vmm_handle = api.Initialize((DWORD)argc, args);
+        if (hasMemMap) {
+            args[argc++] = "-memmap";
+            args[argc++] = mmap_path.c_str();
         }
 
-        // If failed with memmap, retry without (same as LoL DMA's goto reinit)
-        if (!vmm_handle && hasMemMap)
-        {
-            std::cerr << "[!] Init failed with memory map — retrying without...\n";
-            std::error_code ec;
-            std::filesystem::remove(mmap_path, ec);
+        vmm_handle = api.Initialize((DWORD)argc, args);
 
-            LPCSTR args[4];
-            int argc = 0;
+        // Retry without memory map on failure
+        if (!vmm_handle && hasMemMap) {
+            std::cerr << "[!] Init failed with memory map — retrying without...\n";
+            argc = 0;
             args[argc++] = "";
             args[argc++] = "-device";
             args[argc++] = "fpga://algo=0";
-            args[argc++] = "-norefresh";
-
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-
-            std::cout << "[*] VMMDLL_Initialize (no mmap)...\n";
-            std::fflush(stdout);
-
             vmm_handle = api.Initialize((DWORD)argc, args);
         }
 
         if (!vmm_handle) {
-            std::cerr << "[!] VMMDLL_Initialize failed.\n";
+            std::cerr << "[!] VMMDLL_Initialize failed — is the FPGA connected?\n";
             return false;
         }
 
@@ -372,45 +354,19 @@ namespace km
 
         SetFPGA();
 
-        if (!hasMemMap) {
-            std::cout << "[*] Dumping memory map for future runs...\n";
-            DumpMemoryMapFromHandle(vmm_handle);
-        }
-
         return true;
     }
 
     // ---- public: shutdown ---------------------------------------------------
-    // Matches LoL DMA destructor: VMMDLL_Close ONLY.
-    // NO FreeLibrary. NO USB cycling. NO SetupDi.
-    // Process exit handles DLL unload and USB cleanup naturally.
-    // This is THE fix for the "works once, restart PC" problem.
 
     void shutdown()
     {
-        std::cout << "[*] Shutting down DMA...\n";
-
         if (vmm_handle && api.Close) {
             api.Close(vmm_handle);
             vmm_handle = nullptr;
         }
-
-        process_id = 0;
-        base = 0;
-
-        std::cout << "[+] DMA shutdown complete.\n";
-    }
-
-    // ---- public: reattach (refresh without re-init) -------------------------
-    // Same as LoL DMA's Reattach — refreshes VMM state without full re-init.
-    // Use when game restarts but FPGA connection is still alive.
-
-    bool reattach()
-    {
-        if (!vmm_handle || !api.ConfigSet)
-            return false;
-
-        return api.ConfigSet(vmm_handle, VMMDLL_OPT_REFRESH_ALL, 1) != FALSE;
+        // DO NOT FreeLibrary — tearing down FTD3XX/leechcore kills the
+        // FPGA PCIe link.  The OS reclaims the DLLs on process exit.
     }
 
     // ---- public: find process + CR3 fix ------------------------------------
