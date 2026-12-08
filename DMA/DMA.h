@@ -7,9 +7,9 @@
 
 /*
  *  DMA memory-read layer via vmm.dll (MemProcFS / LeechCore).
- *  Dynamically loads VMMDLL + LeechCore + FTD3XX exports.
- *  Implements: memory map dump, FPGA register cleanup, CR3/DTB fix,
- *              scatter reads, and USB device cycling for clean re-init.
+ *  Matches the LoL DMA pattern: LoadLibrary + direct function calls,
+ *  NO FreeLibrary on shutdown, NO USB cycling. VMMDLL_Close only.
+ *  Process exit handles all cleanup naturally.
  */
 
 typedef HANDLE VMM_HANDLE;
@@ -75,6 +75,7 @@ typedef VOID(__stdcall* fn_VMMDLL_Scatter_CloseHandle)(VMMDLL_SCATTER_HANDLE hS)
 // ---- config constants -------------------------------------------------------
 
 #define VMMDLL_OPT_PROCESS_DTB          0x4000000100000000ULL
+#define VMMDLL_OPT_REFRESH_ALL          0x2001000100000000ULL
 #define LC_OPT_FPGA_FPGA_ID             0x0300000100000000ULL
 #define LC_OPT_FPGA_DEVICE_ID           0x0300000200000000ULL
 #define LC_OPT_FPGA_VERSION_MAJOR       0x0300000300000000ULL
@@ -85,29 +86,29 @@ typedef VOID(__stdcall* fn_VMMDLL_Scatter_CloseHandle)(VMMDLL_SCATTER_HANDLE hS)
 
 #define LC_CMD_FPGA_CFGREGPCIE_MARKWR   0x0000000400000000ULL
 
+// ---- LeechCore config struct (proper version, matches LoL DMA) --------------
+
+#define LC_CONFIG_VERSION               0xc0fd0002
+
+struct LC_CONFIG {
+    DWORD dwVersion;
+    DWORD dwPrintfVerbosity;
+    char szDevice[260];
+    char szRemote[260];
+    PVOID pfnPrintfOpt;
+    ULONG64 paMax;
+    BOOL fVolatile;
+    BOOL fWritable;
+    BOOL fRemote;
+    BOOL fRemoteDisableCompress;
+    char szDeviceName[260];
+};
+
 // ---- LeechCore function typedefs -------------------------------------------
 
 typedef HANDLE(__stdcall* fn_LcCreate)(PVOID pLcConfig);
 typedef BOOL(__stdcall* fn_LcCommand)(HANDLE hLC, ULONG64 fOption, DWORD cbDataIn, PBYTE pbDataIn, PBYTE* ppbDataOut, PDWORD pcbDataOut);
 typedef VOID(__stdcall* fn_LcClose)(HANDLE hLC);
-
-// ---- FTD3XX function typedefs (USB device control) -------------------------
-
-typedef ULONG FT_STATUS;
-#define FT_OK   0
-
-// FT_Create flags
-#define FT_OPEN_BY_INDEX        0
-#define FT_OPEN_BY_SERIAL      1
-#define FT_OPEN_BY_DESCRIPTION 2
-
-typedef FT_STATUS(__stdcall* fn_FT_Create)(PVOID pvArg, DWORD dwFlags, HANDLE* pftHandle);
-typedef FT_STATUS(__stdcall* fn_FT_Close)(HANDLE ftHandle);
-typedef FT_STATUS(__stdcall* fn_FT_CycleDevicePort)(HANDLE ftHandle);
-typedef FT_STATUS(__stdcall* fn_FT_ResetDevicePort)(HANDLE ftHandle);
-typedef FT_STATUS(__stdcall* fn_FT_CreateDeviceInfoList)(LPDWORD lpdwNumDevs);
-typedef FT_STATUS(__stdcall* fn_FT_AbortPipe)(HANDLE ftHandle, UCHAR ucPipeID);
-typedef FT_STATUS(__stdcall* fn_FT_SetPipeTimeout)(HANDLE ftHandle, UCHAR ucPipeID, DWORD dwTimeoutMS);
 
 // ---- runtime vtable --------------------------------------------------------
 
@@ -148,15 +149,6 @@ struct VmmApi {
     fn_LcCreate                       LcCreate = nullptr;
     fn_LcCommand                      LcCommand = nullptr;
     fn_LcClose                        LcClose = nullptr;
-
-    // FTD3XX (USB device control)
-    fn_FT_Create                      FT_Create = nullptr;
-    fn_FT_Close                       FT_Close = nullptr;
-    fn_FT_CycleDevicePort             FT_CycleDevicePort = nullptr;
-    fn_FT_ResetDevicePort             FT_ResetDevicePort = nullptr;
-    fn_FT_CreateDeviceInfoList        FT_CreateDeviceInfoList = nullptr;
-    fn_FT_AbortPipe                   FT_AbortPipe = nullptr;
-    fn_FT_SetPipeTimeout              FT_SetPipeTimeout = nullptr;
 };
 
 // ---- public interface -------------------------------------------------------
@@ -170,6 +162,7 @@ namespace km
 
     bool init();
     void shutdown();
+    bool reattach();
     bool find_process(const char* exe_name);
     uintptr_t GetBase();
     bool ReadRaw(uintptr_t address, void* buffer, size_t size);
@@ -186,7 +179,7 @@ namespace km
         ReadRaw(address, arr, sizeof(T) * count);
     }
 
-    // Scatter read support — returns nullptr if unavailable
+    // Scatter read support
     VMMDLL_SCATTER_HANDLE CreateScatterHandle();
     void CloseScatterHandle(VMMDLL_SCATTER_HANDLE handle);
     bool AddScatterRead(VMMDLL_SCATTER_HANDLE handle, uintptr_t address, void* buffer, size_t size);
