@@ -5,6 +5,10 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <SetupAPI.h>
+#include <devguid.h>
+#include <cfgmgr32.h>
+#pragma comment(lib, "setupapi.lib")
 
 namespace km
 {
@@ -188,79 +192,200 @@ namespace km
         return true;
     }
 
+    // ---- internal: Windows SetupDi USB device reset --------------------------
+    //
+    // When FTD3XX can't open the device (status 6 = FT_DEVICE_NOT_OPENED),
+    // it means the previous process left a stale USB handle at the kernel level.
+    // FT_CycleDevicePort needs an open handle, so it can't help us.
+    //
+    // The fix: use Windows SetupDi API to disable and re-enable the USB device.
+    // This is the same as right-clicking in Device Manager → Disable → Enable.
+    // It forces the kernel USB driver to fully tear down and rebuild the device,
+    // clearing all stale handles and pipe state.
+    //
+    // We search for FTDI devices by their known VID/PID hardware IDs.
+    //
+
+    static bool ResetUSBDeviceViaSetupDi()
+    {
+        // FTDI USB3 VID/PID strings to match in hardware IDs
+        // Common FPGA DMA boards use FTDI FT601 (0403:601F) or FT600 (0403:601E)
+        const char* ftdiMatches[] = {
+            "VID_0403&PID_601F",   // FT601 (most common DMA FPGA)
+            "VID_0403&PID_601E",   // FT600
+            "VID_0403",            // any FTDI device as last resort
+        };
+
+        // Get all USB devices
+        HDEVINFO devInfo = SetupDiGetClassDevsA(
+            nullptr, "USB", nullptr,
+            DIGCF_ALLCLASSES | DIGCF_PRESENT);
+
+        if (devInfo == INVALID_HANDLE_VALUE)
+        {
+            std::cerr << "[!] SetupDiGetClassDevs failed (err=" << GetLastError() << ")\n";
+            return false;
+        }
+
+        SP_DEVINFO_DATA devData = {};
+        devData.cbSize = sizeof(devData);
+        bool found = false;
+
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &devData); i++)
+        {
+            // Get hardware ID string
+            char hwId[512] = {};
+            if (!SetupDiGetDeviceRegistryPropertyA(
+                    devInfo, &devData, SPDRP_HARDWAREID,
+                    nullptr, (PBYTE)hwId, sizeof(hwId) - 1, nullptr))
+                continue;
+
+            // Check if this is an FTDI device
+            bool isFTDI = false;
+            for (const char* match : ftdiMatches)
+            {
+                if (strstr(hwId, match))
+                {
+                    isFTDI = true;
+                    break;
+                }
+            }
+
+            if (!isFTDI)
+                continue;
+
+            std::cout << "[*] Found FTDI USB device: " << hwId << "\n";
+            found = true;
+
+            // Disable the device
+            SP_PROPCHANGE_PARAMS params = {};
+            params.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+            params.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+            params.StateChange = DICS_DISABLE;
+            params.Scope = DICS_FLAG_CONFIGSPECIFIC;
+            params.HwProfile = 0;
+
+            if (!SetupDiSetClassInstallParamsA(devInfo, &devData,
+                    &params.ClassInstallHeader, sizeof(params)))
+            {
+                std::cerr << "[!] SetupDi disable params failed (err=" << GetLastError() << ")\n";
+                continue;
+            }
+
+            if (!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, devInfo, &devData))
+            {
+                DWORD err = GetLastError();
+                // ERROR_IN_WOW64 (0xE0000235) or access denied means we need admin
+                std::cerr << "[!] SetupDi disable failed (err=" << err << ")\n";
+                if (err == ERROR_ACCESS_DENIED)
+                    std::cerr << "    Run as Administrator for USB device reset.\n";
+                continue;
+            }
+
+            std::cout << "[+] FTDI device disabled.\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+            // Re-enable the device
+            params.StateChange = DICS_ENABLE;
+            SetupDiSetClassInstallParamsA(devInfo, &devData,
+                &params.ClassInstallHeader, sizeof(params));
+
+            if (SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, devInfo, &devData))
+            {
+                std::cout << "[+] FTDI device re-enabled — USB state fully reset.\n";
+            }
+            else
+            {
+                std::cerr << "[!] SetupDi re-enable failed (err=" << GetLastError()
+                          << ") — device may need manual enable in Device Manager.\n";
+            }
+
+            break; // only reset the first FTDI device found
+        }
+
+        SetupDiDestroyDeviceInfoList(devInfo);
+
+        if (!found)
+            std::cout << "[*] No FTDI USB device found in Device Manager.\n";
+
+        return found;
+    }
+
     // ---- internal: FTD3XX USB device cycling --------------------------------
     //
-    // This is the key to making DMA work on second launch without PC restart.
-    // FT_CycleDevicePort tells the FTDI chip to do a USB bus re-enumeration
-    // (electrically disconnect and reconnect). This fully resets the USB state
-    // so LeechCore can open a fresh connection on the next VMMDLL_Initialize.
+    // Primary method: FT_CycleDevicePort (needs an open FTD3XX handle).
+    // Fallback: SetupDi disable/enable (works even when handle is locked).
     //
 
     static bool CycleUSBDevice()
     {
-        if (!api.FT_Create || !api.FT_Close || !api.FT_CycleDevicePort)
+        // Try FTD3XX method first (cleanest when it works)
+        if (api.FT_Create && api.FT_Close && api.FT_CycleDevicePort)
         {
-            std::cout << "[*] FTD3XX cycling not available.\n";
-            return false;
-        }
-
-        // Check if any FTDI device is present
-        if (api.FT_CreateDeviceInfoList)
-        {
-            DWORD numDevs = 0;
-            FT_STATUS st = api.FT_CreateDeviceInfoList(&numDevs);
-            if (st != FT_OK || numDevs == 0)
+            if (api.FT_CreateDeviceInfoList)
             {
-                std::cout << "[*] No FTDI devices found (st=" << st
-                          << " devs=" << numDevs << ") — nothing to cycle.\n";
-                return false;
+                DWORD numDevs = 0;
+                FT_STATUS st = api.FT_CreateDeviceInfoList(&numDevs);
+                if (st != FT_OK || numDevs == 0)
+                {
+                    std::cout << "[*] No FTDI devices found — nothing to cycle.\n";
+                    return false;
+                }
+                std::cout << "[*] Found " << numDevs << " FTDI device(s).\n";
             }
-            std::cout << "[*] Found " << numDevs << " FTDI device(s).\n";
-        }
 
-        // Open device by index 0 (first FTDI device = the FPGA)
-        HANDLE ftHandle = nullptr;
-        DWORD devIndex = 0;
-        FT_STATUS st = api.FT_Create(&devIndex, FT_OPEN_BY_INDEX, &ftHandle);
-        if (st != FT_OK || !ftHandle)
-        {
-            std::cout << "[*] FT_Create failed (st=" << st
-                      << ") — device may already be released.\n";
-            return false;
-        }
+            HANDLE ftHandle = nullptr;
+            DWORD devIndex = 0;
+            FT_STATUS st = api.FT_Create(&devIndex, FT_OPEN_BY_INDEX, &ftHandle);
 
-        // Abort any pending USB pipe transfers before cycling
-        if (api.FT_AbortPipe)
-        {
-            api.FT_AbortPipe(ftHandle, 0x82);  // bulk IN pipe
-            api.FT_AbortPipe(ftHandle, 0x02);  // bulk OUT pipe
-            std::cout << "[+] USB pipes aborted.\n";
-        }
+            if (st == FT_OK && ftHandle)
+            {
+                // FTD3XX handle opened — use the clean cycle method
+                if (api.FT_AbortPipe)
+                {
+                    api.FT_AbortPipe(ftHandle, 0x82);
+                    api.FT_AbortPipe(ftHandle, 0x02);
+                }
 
-        // Cycle the device port — this is a USB bus-level disconnect/reconnect
-        st = api.FT_CycleDevicePort(ftHandle);
-        if (st == FT_OK)
-        {
-            std::cout << "[+] USB device port cycled — FPGA will re-enumerate.\n";
+                st = api.FT_CycleDevicePort(ftHandle);
+                if (st == FT_OK)
+                {
+                    std::cout << "[+] USB device port cycled via FTD3XX.\n";
+                    api.FT_Close(ftHandle);
+                    return true;
+                }
+
+                // CycleDevicePort failed, try reset
+                if (api.FT_ResetDevicePort)
+                {
+                    st = api.FT_ResetDevicePort(ftHandle);
+                    if (st == FT_OK)
+                    {
+                        std::cout << "[+] USB device port reset via FTD3XX.\n";
+                        api.FT_Close(ftHandle);
+                        return true;
+                    }
+                }
+
+                api.FT_Close(ftHandle);
+                std::cerr << "[!] FTD3XX cycle/reset failed — falling back to SetupDi.\n";
+            }
+            else
+            {
+                // FT_Create failed (status 6 = handle locked by previous run)
+                // This is THE case we need SetupDi for
+                std::cout << "[*] FT_Create failed (st=" << st
+                          << ") — USB handle locked, using SetupDi reset.\n";
+            }
         }
         else
         {
-            std::cerr << "[!] FT_CycleDevicePort failed (st=" << st
-                      << ") — trying ResetDevicePort...\n";
-
-            // Fallback: try reset instead of cycle
-            if (api.FT_ResetDevicePort)
-            {
-                st = api.FT_ResetDevicePort(ftHandle);
-                if (st == FT_OK)
-                    std::cout << "[+] USB device port reset.\n";
-                else
-                    std::cerr << "[!] FT_ResetDevicePort also failed (st=" << st << ").\n";
-            }
+            std::cout << "[*] FTD3XX cycling not available — using SetupDi reset.\n";
         }
 
-        api.FT_Close(ftHandle);
-        return (st == FT_OK);
+        // Fallback: Windows Device Manager level reset (disable + re-enable)
+        // This works even when the FTD3XX handle is locked by a dead process
+        return ResetUSBDeviceViaSetupDi();
     }
 
     // Wait for the FTDI device to re-appear after cycling
