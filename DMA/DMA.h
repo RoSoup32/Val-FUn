@@ -7,8 +7,9 @@
 
 /*
  *  DMA memory-read layer via vmm.dll (MemProcFS / LeechCore).
- *  Dynamically loads VMMDLL + LeechCore exports.
- *  Implements: memory map dump, FPGA register cleanup, CR3/DTB fix, scatter reads.
+ *  Dynamically loads VMMDLL + LeechCore + FTD3XX exports.
+ *  Implements: memory map dump, FPGA register cleanup, CR3/DTB fix,
+ *              scatter reads, and USB device cycling for clean re-init.
  */
 
 typedef HANDLE VMM_HANDLE;
@@ -90,6 +91,24 @@ typedef HANDLE(__stdcall* fn_LcCreate)(PVOID pLcConfig);
 typedef BOOL(__stdcall* fn_LcCommand)(HANDLE hLC, ULONG64 fOption, DWORD cbDataIn, PBYTE pbDataIn, PBYTE* ppbDataOut, PDWORD pcbDataOut);
 typedef VOID(__stdcall* fn_LcClose)(HANDLE hLC);
 
+// ---- FTD3XX function typedefs (USB device control) -------------------------
+
+typedef ULONG FT_STATUS;
+#define FT_OK   0
+
+// FT_Create flags
+#define FT_OPEN_BY_INDEX        0
+#define FT_OPEN_BY_SERIAL      1
+#define FT_OPEN_BY_DESCRIPTION 2
+
+typedef FT_STATUS(__stdcall* fn_FT_Create)(PVOID pvArg, DWORD dwFlags, HANDLE* pftHandle);
+typedef FT_STATUS(__stdcall* fn_FT_Close)(HANDLE ftHandle);
+typedef FT_STATUS(__stdcall* fn_FT_CycleDevicePort)(HANDLE ftHandle);
+typedef FT_STATUS(__stdcall* fn_FT_ResetDevicePort)(HANDLE ftHandle);
+typedef FT_STATUS(__stdcall* fn_FT_CreateDeviceInfoList)(LPDWORD lpdwNumDevs);
+typedef FT_STATUS(__stdcall* fn_FT_AbortPipe)(HANDLE ftHandle, UCHAR ucPipeID);
+typedef FT_STATUS(__stdcall* fn_FT_SetPipeTimeout)(HANDLE ftHandle, UCHAR ucPipeID, DWORD dwTimeoutMS);
+
 // ---- runtime vtable --------------------------------------------------------
 
 struct VmmApi {
@@ -129,6 +148,15 @@ struct VmmApi {
     fn_LcCreate                       LcCreate = nullptr;
     fn_LcCommand                      LcCommand = nullptr;
     fn_LcClose                        LcClose = nullptr;
+
+    // FTD3XX (USB device control)
+    fn_FT_Create                      FT_Create = nullptr;
+    fn_FT_Close                       FT_Close = nullptr;
+    fn_FT_CycleDevicePort             FT_CycleDevicePort = nullptr;
+    fn_FT_ResetDevicePort             FT_ResetDevicePort = nullptr;
+    fn_FT_CreateDeviceInfoList        FT_CreateDeviceInfoList = nullptr;
+    fn_FT_AbortPipe                   FT_AbortPipe = nullptr;
+    fn_FT_SetPipeTimeout              FT_SetPipeTimeout = nullptr;
 };
 
 // ---- public interface -------------------------------------------------------

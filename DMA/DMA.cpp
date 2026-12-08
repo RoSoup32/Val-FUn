@@ -33,7 +33,7 @@ namespace km
         if (!api.hLeechCore)
             std::cerr << "[!] leechcore.dll not found — FPGA setup will be skipped.\n";
         if (!api.hFTD3XX)
-            std::cerr << "[!] FTD3XX.dll not found — FPGA USB may not work.\n";
+            std::cerr << "[!] FTD3XX.dll not found — USB device cycling unavailable.\n";
 
         return true;
     }
@@ -81,6 +81,20 @@ namespace km
         api.LcCreate  = (fn_LcCreate)  V(api.hLeechCore, "LcCreate");
         api.LcCommand = (fn_LcCommand) V(api.hLeechCore, "LcCommand");
         api.LcClose   = (fn_LcClose)   V(api.hLeechCore, "LcClose");
+
+        // FTD3XX — USB device control (optional but critical for re-launch)
+        api.FT_Create              = (fn_FT_Create)              V(api.hFTD3XX, "FT_Create");
+        api.FT_Close               = (fn_FT_Close)               V(api.hFTD3XX, "FT_Close");
+        api.FT_CycleDevicePort     = (fn_FT_CycleDevicePort)     V(api.hFTD3XX, "FT_CycleDevicePort");
+        api.FT_ResetDevicePort     = (fn_FT_ResetDevicePort)     V(api.hFTD3XX, "FT_ResetDevicePort");
+        api.FT_CreateDeviceInfoList = (fn_FT_CreateDeviceInfoList)V(api.hFTD3XX, "FT_CreateDeviceInfoList");
+        api.FT_AbortPipe           = (fn_FT_AbortPipe)           V(api.hFTD3XX, "FT_AbortPipe");
+        api.FT_SetPipeTimeout      = (fn_FT_SetPipeTimeout)      V(api.hFTD3XX, "FT_SetPipeTimeout");
+
+        if (api.FT_Create && api.FT_Close && api.FT_CycleDevicePort)
+            std::cout << "[+] FTD3XX USB control available — re-launch support enabled.\n";
+        else
+            std::cout << "[*] FTD3XX USB control not available — re-launch may require PC restart.\n";
 
         return true;
     }
@@ -172,6 +186,116 @@ namespace km
         }
 
         return true;
+    }
+
+    // ---- internal: FTD3XX USB device cycling --------------------------------
+    //
+    // This is the key to making DMA work on second launch without PC restart.
+    // FT_CycleDevicePort tells the FTDI chip to do a USB bus re-enumeration
+    // (electrically disconnect and reconnect). This fully resets the USB state
+    // so LeechCore can open a fresh connection on the next VMMDLL_Initialize.
+    //
+
+    static bool CycleUSBDevice()
+    {
+        if (!api.FT_Create || !api.FT_Close || !api.FT_CycleDevicePort)
+        {
+            std::cout << "[*] FTD3XX cycling not available.\n";
+            return false;
+        }
+
+        // Check if any FTDI device is present
+        if (api.FT_CreateDeviceInfoList)
+        {
+            DWORD numDevs = 0;
+            FT_STATUS st = api.FT_CreateDeviceInfoList(&numDevs);
+            if (st != FT_OK || numDevs == 0)
+            {
+                std::cout << "[*] No FTDI devices found (st=" << st
+                          << " devs=" << numDevs << ") — nothing to cycle.\n";
+                return false;
+            }
+            std::cout << "[*] Found " << numDevs << " FTDI device(s).\n";
+        }
+
+        // Open device by index 0 (first FTDI device = the FPGA)
+        HANDLE ftHandle = nullptr;
+        DWORD devIndex = 0;
+        FT_STATUS st = api.FT_Create(&devIndex, FT_OPEN_BY_INDEX, &ftHandle);
+        if (st != FT_OK || !ftHandle)
+        {
+            std::cout << "[*] FT_Create failed (st=" << st
+                      << ") — device may already be released.\n";
+            return false;
+        }
+
+        // Abort any pending USB pipe transfers before cycling
+        if (api.FT_AbortPipe)
+        {
+            api.FT_AbortPipe(ftHandle, 0x82);  // bulk IN pipe
+            api.FT_AbortPipe(ftHandle, 0x02);  // bulk OUT pipe
+            std::cout << "[+] USB pipes aborted.\n";
+        }
+
+        // Cycle the device port — this is a USB bus-level disconnect/reconnect
+        st = api.FT_CycleDevicePort(ftHandle);
+        if (st == FT_OK)
+        {
+            std::cout << "[+] USB device port cycled — FPGA will re-enumerate.\n";
+        }
+        else
+        {
+            std::cerr << "[!] FT_CycleDevicePort failed (st=" << st
+                      << ") — trying ResetDevicePort...\n";
+
+            // Fallback: try reset instead of cycle
+            if (api.FT_ResetDevicePort)
+            {
+                st = api.FT_ResetDevicePort(ftHandle);
+                if (st == FT_OK)
+                    std::cout << "[+] USB device port reset.\n";
+                else
+                    std::cerr << "[!] FT_ResetDevicePort also failed (st=" << st << ").\n";
+            }
+        }
+
+        api.FT_Close(ftHandle);
+        return (st == FT_OK);
+    }
+
+    // Wait for the FTDI device to re-appear after cycling
+    static bool WaitForDevice(int timeoutMs = 8000)
+    {
+        if (!api.FT_CreateDeviceInfoList)
+            return true; // can't check, assume it's there
+
+        auto start = std::chrono::steady_clock::now();
+        int pollCount = 0;
+
+        while (true)
+        {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+
+            if (elapsed >= timeoutMs)
+            {
+                std::cerr << "[!] Timeout waiting for FTDI device to re-appear.\n";
+                return false;
+            }
+
+            DWORD numDevs = 0;
+            FT_STATUS st = api.FT_CreateDeviceInfoList(&numDevs);
+            if (st == FT_OK && numDevs > 0)
+            {
+                if (pollCount > 0) // only print if we actually waited
+                    std::cout << "[+] FTDI device re-appeared after "
+                              << elapsed << "ms.\n";
+                return true;
+            }
+
+            pollCount++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
     }
 
     // ---- internal: CR3 / DTB fix --------------------------------------------
@@ -319,15 +443,25 @@ namespace km
         if (!ResolveExports())
             return false;
 
-        // Check for existing memory map (do NOT create a temp handle to dump one —
-        // that opens the FPGA with different args and poisons the device state)
+        // Pre-init: try to cycle the USB device in case it's stuck from a previous run.
+        // This is what prevents the "works once, restart PC" problem.
+        // If the device is clean (first run after boot), this harmlessly fails.
+        std::cout << "[*] Checking FPGA USB state...\n";
+        if (CycleUSBDevice())
+        {
+            // Device was cycled — wait for it to re-enumerate on the USB bus
+            std::cout << "[*] Waiting for FPGA to re-enumerate...\n";
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            WaitForDevice(8000);
+        }
+
+        // Check for existing memory map
         std::string mmap_path = GetMemMapPath();
         bool hasMemMap = std::filesystem::exists(mmap_path);
         if (hasMemMap)
             std::cout << "[+] Reusing memory map: " << mmap_path << "\n";
 
-        // Try init — with retries in case FPGA USB is still releasing from last run
-        // Attempt order: with mmap → without mmap → wait+retry × 3
+        // Try init — with retries in case FPGA USB is still settling
         int maxRetries = 5;
         for (int attempt = 0; attempt < maxRetries; attempt++)
         {
@@ -360,11 +494,24 @@ namespace km
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
             else if (attempt < maxRetries - 1) {
-                int waitSec = (attempt + 1) * 2; // 2s, 4s, 6s, 8s
-                std::cerr << "[!] Init failed — FPGA may still be releasing. Waiting "
-                          << waitSec << "s before retry...\n";
+                // On retry, try cycling USB again — the device might need another kick
+                std::cerr << "[!] Init failed — attempting USB device reset...\n";
                 std::fflush(stderr);
-                std::this_thread::sleep_for(std::chrono::seconds(waitSec));
+
+                if (CycleUSBDevice())
+                {
+                    std::cout << "[*] Waiting for re-enumeration...\n";
+                    std::this_thread::sleep_for(std::chrono::seconds(3));
+                    WaitForDevice(8000);
+                }
+                else
+                {
+                    // No cycling available, just wait
+                    int waitSec = (attempt + 1) * 2;
+                    std::cerr << "[!] Waiting " << waitSec << "s before retry...\n";
+                    std::fflush(stderr);
+                    std::this_thread::sleep_for(std::chrono::seconds(waitSec));
+                }
             }
         }
 
@@ -391,12 +538,24 @@ namespace km
     }
 
     // ---- public: shutdown ---------------------------------------------------
+    //
+    // Shutdown order is critical for allowing re-launch without PC restart:
+    //   1. Clear FPGA PCIe registers (abort pending DMA transactions)
+    //   2. Close VMM handle (this internally closes LeechCore → FTD3XX)
+    //   3. Wait for internal cleanup to finish
+    //   4. Cycle USB device port (force FTDI chip to re-enumerate)
+    //   5. Wait for USB re-enumeration
+    //   6. Free DLLs
+    //   7. Delete stale memory map
+    //
 
     void shutdown()
     {
         std::cout << "[*] Shutting down DMA...\n";
 
-        // Reset FPGA PCIe registers BEFORE closing the VMM handle
+        // Step 1: Clear FPGA PCIe registers through the existing VMM connection.
+        // This aborts any pending TLP transactions on the FPGA's DMA engine.
+        // We use the "existing" LeechCore connection so we don't open a new USB pipe.
         if (vmm_handle && api.LcCreate && api.LcCommand && api.LcClose)
         {
             BYTE config[1024] = {};
@@ -406,35 +565,69 @@ namespace km
             HANDLE hLC = api.LcCreate(config);
             if (hLC)
             {
+                // Write abort to multiple PCIe config registers to be thorough
                 unsigned char abort_val[4] = { 0x10, 0x00, 0x10, 0x00 };
                 api.LcCommand(hLC,
                     LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x002,
                     4, abort_val, NULL, NULL);
+
+                // Also clear register 0x000 — some FPGA firmwares need both
+                unsigned char clear_val[4] = { 0x00, 0x00, 0x00, 0x00 };
+                api.LcCommand(hLC,
+                    LC_CMD_FPGA_CFGREGPCIE_MARKWR | 0x000,
+                    4, clear_val, NULL, NULL);
+
                 api.LcClose(hLC);
                 std::cout << "[+] FPGA PCIe registers cleared.\n";
             }
         }
 
-        // Close VMM handle first — this releases LeechCore's internal FPGA handle
+        // Step 2: Close VMM handle — this releases LeechCore's internal FPGA handle
+        // and LeechCore releases FTD3XX's USB pipe. This MUST happen before we
+        // touch FTD3XX directly.
         if (vmm_handle && api.Close) {
             api.Close(vmm_handle);
             vmm_handle = nullptr;
             std::cout << "[+] VMM handle closed.\n";
         }
 
-        // Free DLLs — this releases the FTD3XX USB handle
+        // Step 3: Wait for the VMM/LeechCore/FTD3XX internal cleanup to finish.
+        // The USB driver needs time to process the pipe close at the kernel level.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+
+        // Step 4: Cycle the USB device port. This is the critical step —
+        // it tells the FTDI chip to electrically disconnect and reconnect on the
+        // USB bus. This clears ALL stale state in the FTD3XX driver and the chip.
+        // Without this, the next VMMDLL_Initialize fails because the driver thinks
+        // the device is still in use.
+        bool cycled = CycleUSBDevice();
+
+        // Step 5: Wait for USB re-enumeration (the device disappears and comes back)
+        if (cycled)
+        {
+            std::cout << "[*] Waiting for USB re-enumeration...\n";
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            WaitForDevice(8000);
+        }
+        else
+        {
+            // Cycling wasn't available or failed — longer wait as fallback
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        }
+
+        // Step 6: Free DLLs — safe now because all handles are released
         if (api.hVmm)       { FreeLibrary(api.hVmm);       api.hVmm = nullptr; }
         if (api.hLeechCore)  { FreeLibrary(api.hLeechCore);  api.hLeechCore = nullptr; }
         if (api.hFTD3XX)     { FreeLibrary(api.hFTD3XX);     api.hFTD3XX = nullptr; }
 
         // Reset all function pointers
         api = {};
+        process_id = 0;
+        base = 0;
 
-        // Wait for USB device to fully release before the process exits
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         std::cout << "[+] DMA shutdown complete.\n";
 
-        // Delete stale memory map — fresh one on next launch
+        // Step 7: Delete stale memory map — fresh one on next launch
         std::error_code ec;
         std::filesystem::remove(GetMemMapPath(), ec);
     }
