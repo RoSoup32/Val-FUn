@@ -4,9 +4,6 @@
 #include <fstream>
 #include <string>
 
-inline float Width  = 1920.f;
-inline float Height = 1080.f;
-
 enum PaletteIdx { CLR_RED, CLR_GREEN, CLR_BLUE, CLR_YELLOW, CLR_CYAN, CLR_MAGENTA, CLR_WHITE, CLR_ORANGE, CLR_MAX };
 
 inline COLORREF PaletteColor(int idx)
